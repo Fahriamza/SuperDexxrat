@@ -52,14 +52,6 @@ beforeSettings { settings ->
     maven { url mirror }
   }
 }
-beforeProject { project ->
-  project.buildscript.repositories {
-    maven { url mirror }
-  }
-  project.repositories {
-    maven { url mirror }
-  }
-}
 EOF
 
 # ── Paksa versi Gradle wrapper proyek ke versi minimum ─────────────────────
