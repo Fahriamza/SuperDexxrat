@@ -1,8 +1,7 @@
-
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════════════════
 #  build-profile.sh — dipanggil dari workflow GitHub Actions (build-flutter.yml)
-#  Menggantikan baris flutter build apk ... lama.
+#  Menggantikan baris `flutter build apk ...` lama.
 #
 #  Input (env):
 #    BUILD_TYPE : debug | release      (payload.buildType)
@@ -14,7 +13,7 @@
 #  low  = support HP lama -> armeabi-v7a + arm64-v8a, jalan di device low-end
 #
 #  Output: APK ada di build/app/outputs/flutter-apk/ ; path ditulis ke
-#          $GITHUB_OUTPUT sebagai apk_path.
+#          $GITHUB_OUTPUT sebagai `apk_path`.
 # ═══════════════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -30,7 +29,6 @@ case "$PERF_MODE"  in fast|low)      ;; *) PERF_MODE=fast ;; esac
 echo "▶ Build profile: type=$BUILD_TYPE perf=$PERF_MODE"
 
 # ── Gradle tuning di level USER (~/.gradle/gradle.properties) ──────────────
-# Level user tidak ditimpa project, dan tidak mengubah isi project user.
 GRADLE_HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
 mkdir -p "$GRADLE_HOME_DIR"
 GP="$GRADLE_HOME_DIR/gradle.properties"
@@ -44,11 +42,27 @@ GP="$GRADLE_HOME_DIR/gradle.properties"
   echo "kotlin.daemon.jvmargs=-Xmx2g"
 } > "$GP"
 
-# ── Paksa versi Gradle wrapper proyek (hasil unzip) ke versi minimum ───────
-# Proyek yang di-build berasal dari ZIP yang didownload tiap run, jadi versi
-# gradle-wrapper.properties di dalamnya bisa jadi sudah usang (mis. 8.12.0)
-# sementara Flutter yang dipakai runner butuh versi lebih baru. Patch di sini
-# supaya berlaku untuk ZIP apa pun, tanpa harus edit tiap zip secara manual.
+# ── Mirror Maven Central (hindari 429 Too Many Requests) ───────────────────
+INIT_DIR="$GRADLE_HOME_DIR/init.d"
+mkdir -p "$INIT_DIR"
+cat > "$INIT_DIR/mirror.gradle" <<'EOF'
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+beforeSettings { settings ->
+  settings.pluginManagement.repositories {
+    maven { url mirror }
+  }
+}
+beforeProject { project ->
+  project.buildscript.repositories {
+    maven { url mirror }
+  }
+  project.repositories {
+    maven { url mirror }
+  }
+}
+EOF
+
+# ── Paksa versi Gradle wrapper proyek ke versi minimum ─────────────────────
 MIN_GRADLE="9.3.1"
 upgrade_gradle_wrapper() {
   local dir="$1"
@@ -57,20 +71,18 @@ upgrade_gradle_wrapper() {
   if [ -n "$wrapper" ]; then
     echo "▶ Memaksa Gradle wrapper -> $MIN_GRADLE ($wrapper)"
     sed -i -E "s#gradle-[0-9]+(\.[0-9]+)*-(bin|all)\.zip#gradle-${MIN_GRADLE}-bin.zip#" "$wrapper"
+    grep -q "gradle-${MIN_GRADLE}-bin.zip" "$wrapper" || echo "⚠ Gradle wrapper tidak berhasil diganti di $wrapper" >&2
   else
     echo "⚠ gradle-wrapper.properties tidak ditemukan di $dir (lanjut tanpa dipaksa)" >&2
   fi
 }
 
-# ── Paksa versi Android Gradle Plugin (AGP) ke versi minimum ──────────────
-# Sama alasannya dengan Gradle wrapper di atas: AGP bawaan di dalam ZIP bisa
-# lebih lama dari yang diwajibkan Flutter, jadi dipaksa di sini.
+# ── Paksa versi Android Gradle Plugin (AGP) ke versi minimum ───────────────
 MIN_AGP="9.1.1"
 upgrade_agp_version() {
   local dir="$1"
   local f
 
-  # Template baru: plugins block di semua settings.gradle(.kts) yang memuat AGP
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     echo "▶ Memaksa AGP (plugins block) -> $MIN_AGP ($f)"
@@ -78,22 +90,22 @@ upgrade_agp_version() {
     grep -q "\"$MIN_AGP\"" "$f" || echo "⚠ AGP tidak berhasil diganti di $f" >&2
   done < <(find "$dir" -maxdepth 6 \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) 2>/dev/null | xargs -r grep -l 'com\.android\.application' 2>/dev/null || true)
 
-  # Template lama: classpath com.android.tools.build:gradle:X
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     echo "▶ Memaksa AGP (classpath) -> $MIN_AGP ($f)"
     sed -i -E "s#(com\.android\.tools\.build:gradle:)[0-9]+(\.[0-9]+)*#\1${MIN_AGP}#" "$f"
+    grep -q "com.android.tools.build:gradle:${MIN_AGP}" "$f" || echo "⚠ AGP (classpath) tidak berhasil diganti di $f" >&2
   done < <(find "$dir" -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) 2>/dev/null | xargs -r grep -l 'com\.android\.tools\.build:gradle:' 2>/dev/null || true)
 
-  # Diagnosa: tampilkan semua versi AGP yang tersisa di project
-  grep -rn "com.android.application\|com.android.tools.build:gradle" "$dir" --include=*.gradle --include=*.kts 2>/dev/null || true
+  echo "▶ Diagnosa versi AGP setelah patch:"
+  grep -rn "com\.android\.application\|com\.android\.tools\.build:gradle" "$dir" --include=*.gradle --include=*.kts 2>/dev/null || true
 }
 
-# ═══ ENGINE NATIVE (Android Gradle: gradlew assemble<Type>) ═══════════════════
+
+# ═══ ENGINE NATIVE ═══════════════════════════════════════════════════════
 if [ "$ENGINE" = "native" ]; then
   echo "▶ Engine NATIVE (Gradle) type=$BUILD_TYPE"
   cd "$PROJECT_DIR"
-  # cari root project (folder yang memuat settings.gradle / settings.gradle.kts)
   SETTINGS="$(find . -maxdepth 3 \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/node_modules/*' | head -n1 || true)"
   if [ -z "$SETTINGS" ]; then
     echo "✖ settings.gradle tidak ditemukan. Pastikan ZIP berisi project Android (settings.gradle + folder app/)." >&2
@@ -104,7 +116,6 @@ if [ "$ENGINE" = "native" ]; then
   upgrade_gradle_wrapper "$ROOT_DIR"
   upgrade_agp_version "$ROOT_DIR"
 
-  # lisensi & platform Android SDK (runner GitHub sudah punya SDK; ini hanya jaga-jaga)
   if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
     yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
     CSDK="$(grep -RhoE 'compileSdk(Version)?[ =]+[0-9]+' --include=*.gradle --include=*.kts . 2>/dev/null | grep -oE '[0-9]+$' | sort -nr | head -1 || true)"
@@ -118,14 +129,20 @@ if [ "$ENGINE" = "native" ]; then
   [ "$BUILD_TYPE" = "debug" ] && TASK="assembleDebug" || TASK="assembleRelease"
 
   run_gradle() { $GR --no-daemon --stacktrace --warning-mode=summary "$TASK"; }
-  if ! run_gradle; then
-    echo "⚠ Gradle gagal, mencoba ulang sekali dengan state bersih..." >&2
-    $GR --stop >/dev/null 2>&1 || true
-    rm -rf ~/.gradle/daemon 2>/dev/null || true
-    run_gradle
-  fi
 
-  # cari APK hasil build (utamakan sesuai tipe)
+  ok=0
+  for attempt in 1 2 3; do
+    echo "▶ Gradle $TASK (percobaan $attempt)"
+    if run_gradle; then ok=1; break; fi
+    echo "⚠ Gradle gagal (percobaan $attempt). Error asli ada di log di atas baris ini." >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 45))
+      $GR --stop >/dev/null 2>&1 || true
+      rm -rf ~/.gradle/daemon 2>/dev/null || true
+    fi
+  done
+  [ "$ok" = 1 ] || { echo "✖ Gradle gagal setelah 3 percobaan" >&2; exit 1; }
+
   PAT="*release*.apk"; [ "$BUILD_TYPE" = "debug" ] && PAT="*debug*.apk"
   FOUND="$(find . -path '*/outputs/apk/*' -name "$PAT" -not -name '*unsigned*' | head -n1 || true)"
   [ -z "$FOUND" ] && FOUND="$(find . -path '*/outputs/apk/*' -name '*.apk' | head -n1 || true)"
@@ -133,7 +150,6 @@ if [ "$ENGINE" = "native" ]; then
     echo "✖ APK tidak ditemukan setelah build Gradle." >&2
     exit 1
   fi
-  # samakan lokasi dengan engine Flutter agar langkah upload artifact di workflow tidak perlu diubah
   mkdir -p build/app/outputs/flutter-apk
   cp "$FOUND" "build/app/outputs/flutter-apk/app-$BUILD_TYPE.apk"
   APK="build/app/outputs/flutter-apk/app-$BUILD_TYPE.apk"
@@ -143,9 +159,6 @@ if [ "$ENGINE" = "native" ]; then
 fi
 
 # ── Flag flutter per mode ──────────────────────────────────────────────────
-# PENTING: ABI WAJIB lewat flag CLI. Flutter selalu mengirim -Ptarget-platform
-# sendiri, jadi mengisi target-platform di gradle.properties project tidak
-# akan berpengaruh.
 if [ "$PERF_MODE" = "low" ]; then
   PLATFORMS="android-arm,android-arm64"
 else
@@ -159,19 +172,23 @@ flutter pub get
 
 FLAGS=(--"$BUILD_TYPE" --target-platform "$PLATFORMS" --no-pub)
 if [ "$PERF_MODE" = "fast" ]; then
-  FLAGS+=(--no-tree-shake-icons)   # lewati langkah tree-shake icon (hemat waktu)
+  FLAGS+=(--no-tree-shake-icons)
 fi
 
-echo "▶ flutter build apk ${FLAGS[*]}"
-if ! flutter build apk "${FLAGS[@]}"; then
-  # Stabilitas: 1x retry dengan state bersih (daemon/cache Gradle yang macet sering jadi penyebab gagal acak)
-  echo "⚠ Build gagal, mencoba ulang sekali dengan state bersih..." >&2
-  (cd android 2>/dev/null && ./gradlew --stop >/dev/null 2>&1) || true
-  rm -rf ~/.gradle/daemon 2>/dev/null || true
-  flutter clean >/dev/null 2>&1 || true
-  flutter pub get
-  flutter build apk "${FLAGS[@]}"
-fi
+ok=0
+for attempt in 1 2 3; do
+  echo "▶ flutter build apk ${FLAGS[*]} (percobaan $attempt)"
+  if flutter build apk "${FLAGS[@]}"; then ok=1; break; fi
+  echo "⚠ Build gagal (percobaan $attempt). Error asli ada di log di atas baris ini." >&2
+  if [ "$attempt" -lt 3 ]; then
+    sleep $((attempt * 45))
+    (cd android 2>/dev/null && ./gradlew --stop >/dev/null 2>&1) || true
+    rm -rf ~/.gradle/daemon 2>/dev/null || true
+    flutter clean >/dev/null 2>&1 || true
+    flutter pub get
+  fi
+done
+[ "$ok" = 1 ] || { echo "✖ Build gagal setelah 3 percobaan" >&2; exit 1; }
 
 APK="$(ls -1 build/app/outputs/flutter-apk/app-*.apk 2>/dev/null | head -n1 || true)"
 if [ -z "$APK" ]; then
