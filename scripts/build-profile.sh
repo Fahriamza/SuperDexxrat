@@ -47,8 +47,12 @@ INIT_DIR="$GRADLE_HOME_DIR/init.d"
 mkdir -p "$INIT_DIR"
 cat > "$INIT_DIR/mirror.gradle" <<'EOF'
 def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+cat > "$INIT_DIR/mirror.gradle" <<'EOF'
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
 beforeSettings { settings ->
   settings.pluginManagement.repositories {
+    gradlePluginPortal()
+    google()
     maven { url mirror }
   }
 }
